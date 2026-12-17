@@ -11,6 +11,10 @@
 | GET | `/tiers` | `eventIds={comma-separated IDs}&lowestPricePerEvent=true` | None | [Tier[]](#tier) | `200 OK` | [`400 - INVALID_QUERY`](#error-codes) | **S2:** Supplies the lowest tier price for each event in one batch. |
 | POST | `/events/{eventId}/holds` | None | `{"tierId": "tier_123", "quantity": 2}` | [Hold](#hold) | `201 Created` | [`400 - INVALID_HOLD_REQUEST`](#error-codes)<br>[`404 - TIER_NOT_FOUND`](#error-codes)<br>[`409 - NUM_TICKETS_UNAVAILABLE`](#error-codes) | **S3:** Reserves tickets in the attendee’s selected tier. |
 | GET | `/v1/orders` | `createdAtFrom={timestamp}&limit={limit}&cursor={cursor}` | None | [OrderPage](#orderpage) | `200 OK` | [`400 - INVALID_LIMIT`](#error-codes)<br>[`400 - INVALID_CREATED_AT_FROM`](#error-codes)<br>[`400 - INVALID_CURSOR`](#error-codes) | **S4:** Supplies orders for the partner’s nightly sync. |
+| PATCH | `/events/{eventId}` | None | `{ title?: string, description?: string }`. Send at least one field. | [Event](#event) | `200 OK` | [`400 - INVALID_REQUEST`](#error-codes)<br>[`401 - UNAUTHORIZED`](#error-codes)<br>[`403 - FORBIDDEN`](#error-codes)<br>[`404 - EVENT_NOT_FOUND`](#error-codes) | **Auth S4:** Updates the title or description of an event the organizer owns. |
+| POST | `/events/{eventId}/holds` | None | `{"tierId": "tier_123", "quantity": 2}` | [Hold](#hold) | `201 Created` | [`400 - INVALID_HOLD_REQUEST`](#error-codes)<br>[`401 - UNAUTHORIZED`](#error-codes)<br>[`403 - FORBIDDEN`](#error-codes)<br>[`404 - TIER_NOT_FOUND`](#error-codes)<br>[`409 - NUM_TICKETS_UNAVAILABLE`](#error-codes) | **Auth S3:** Reserves tickets in the signed-in attendee’s selected tier. |
+| GET | `/v1/orders` | Optional `createdAtFrom`, `limit`, `cursor`, `eventId` | None | [OrderPage](#orderpage) | `200 OK` | [`400 - INVALID_LIMIT`](#error-codes)<br>[`400 - INVALID_CREATED_AT_FROM`](#error-codes)<br>[`400 - INVALID_CURSOR`](#error-codes)<br>[`401 - UNAUTHORIZED`](#error-codes) | **Auth S3/S4:** Lists orders the caller is allowed to see. Applies ownership and any requested filters before pagination. |
+| GET | `/v1/orders/{orderId}` | None | None | [Order](#order) | `200 OK` | [`401 - UNAUTHORIZED`](#error-codes)<br>[`403 - FORBIDDEN`](#error-codes)<br>[`404 - ORDER_NOT_FOUND`](#error-codes) | **Auth S3:** Returns one order when `order.buyerUserId == token.sub`. |
 
 #### Data Requirements and Expected Behavior
 
@@ -108,11 +112,13 @@ expiresAt: string;
 }
 ```
 #### Order
+Orders checks order.buyerUserId == token.sub to determine whether the signed-in attendee owns the order.
 ```typescript
 interface Order {
 id: string;
 eventId: string;
 tierId: string;
+buyerUserId: string;
 quantity: number;
 totalCents: number;
 buyerEmail: string;
@@ -120,7 +126,6 @@ createdAt: string;
 }
 ```
 #### OrderPage
-
 ```typescript
 interface OrderPage {
   orders: Order[];
@@ -137,18 +142,26 @@ interface OrderPage {
 | `400 Bad Request` | `INVALID_QUERY` | The end date is before the start date. | End date must be on or after start date. |
 | `400 Bad Request` | `INVALID_QUERY` | The browse limit is invalid. | The limit must be an integer from 1 to 20. |
 | `400 Bad Request` | `INVALID_QUERY` | `eventIds` is missing or malformed. | Provide event IDs as a comma-separated list of non-empty event IDs. |
-| `400 Bad Request` | `INVALID_QUERY` | `lowestPricePerEvent` is missing or invalid. | Provide lowestPricePerEvent as true or false. |
+| `400 Bad Request` | `INVALID_QUERY` | `lowestPricePerEvent` has a value other than `true`, `false`, or an empty string. | Provide lowestPricePerEvent as true or false, or leave it blank. |
 | `400 Bad Request` | `INVALID_HOLD_REQUEST` | The hold request body is malformed or is not a JSON object. | Provide a JSON object with tierId and quantity. |
 | `400 Bad Request` | `INVALID_HOLD_REQUEST` | `tierId` is missing, blank, or the wrong type. | Provide tierId as a non-empty string. |
 | `400 Bad Request` | `INVALID_HOLD_REQUEST` | `quantity` is missing or is not a positive integer. | Ticket quantity is required and must be a positive integer. |
 | `400 Bad Request` | `INVALID_LIMIT` | The order page limit is invalid. | The limit must be an integer from 1 to 100. |
-| `400 Bad Request` | `INVALID_CREATED_AT_FROM` | `createdAtFrom` is missing or invalid. | createdAtFrom must be a valid UTC timestamp, such as 2026-11-20T08:00:00Z. |
-| `400 Bad Request` | `INVALID_CURSOR` | A supplied cursor is invalid or belongs to a different `createdAtFrom` value. | Use the nextCursor from the previous response with the same createdAtFrom value. |
+| `400 Bad Request` | `INVALID_CREATED_AT_FROM` | `createdAtFrom` is supplied but is not a valid UTC timestamp. | createdAtFrom must be a valid UTC timestamp, such as 2026-11-20T08:00:00Z. |
+| `400 Bad Request` | `INVALID_CURSOR` | A supplied cursor is invalid or belongs to a different `createdAtFrom` value. | Use the nextCursor from the previous response with the same filters. |
+| `400 Bad Request` | `INVALID_REQUEST` | An Auth or event update body is malformed or contains invalid fields. Signup accepts only `email` and `password`. An event update requires at least one of `title` or `description`. | The request body is invalid. |
+| `401 Unauthorized` | `UNAUTHORIZED` | The request targets a protected operation and the access token is missing, invalid, or expired. | A valid access token is required. |
+| `401 Unauthorized` | `INVALID_CREDENTIALS` | Login fails because either the email or password is incorrect. The same message would be returned in both cases. | Invalid email or password. |
+| `401 Unauthorized` | `INVALID_REFRESH_TOKEN` | The refresh token is unknown, expired, revoked or already used. If a used token is sent to `/auth/refresh` again, Auth revokes its entire refresh-token family. | Invalid or expired session. Please log in again. |
+| `403 Forbidden` | `FORBIDDEN` | The caller has a valid access token, but their role or ownership does not allow the requested action. | You do not have permission to perform this action. |
 | `404 Not Found` | `EVENT_NOT_FOUND` | No event matches the supplied ID. | The event cannot be found. |
 | `404 Not Found` | `VENUE_NOT_FOUND` | No venue matches the supplied ID. | The venue cannot be found. |
 | `404 Not Found` | `ORGANIZER_NOT_FOUND` | No organizer matches the supplied ID. | The organizer cannot be found. |
 | `404 Not Found` | `TIER_NOT_FOUND` | The selected tier cannot be found under the supplied event ID. | The ticket tier cannot be found. |
-| `409 Conflict` | `NUM_TICKETS_UNAVAILABLE` | The requested quantity exceeds the seats remaining in the selected tier. | The selected ticket quantity is not available. |
+| `404 Not Found` | `ORDER_NOT_FOUND` | The order does not exist or belongs to another attendee. | The order cannot be found. |
+| `409 Conflict` | `NUM_TICKETS_UNAVAILABLE` | The requested quantity exceeds the seats remaining in the selected tier. | The selected ticket quantity is not available. Also, returns error.quantityRemaining. |
+| `409 Conflict` | `EMAIL_ALREADY_EXISTS` | A signup request uses a previously registered email address. | The supplied email is already a registered user. Please login or supply a new email. |
+| `503 Service Unavailable` | `SERVICE_UNAVAILABLE` | Orders cannot verify event ownership because Catalog is unavailable. | Order information is temporarily unavailable. Please try again later. |
 
 #### Standard error response
 
@@ -302,3 +315,147 @@ Test Fixtures:
 | G01 | Load the full event detail screen in one request | `query { event(id: "event123") { title description startsAt venue { name address city } organizer { name } tiers { id name priceCents quantityRemaining } } }` | `200 OK` | `data.event` returns the Bruins game details, venue, organizer, and all three tiers with their prices and seat counts. No GraphQL errors. |
 | G02 | Load the mobile browse list with just the fields it needs | `query { browseEvents(city: "Tampa", start_date: "2026-12-01", end_date: "2026-12-31") { title startsAt lowestTierPriceCents } }` | `200 OK` | `data.browseEvents` returns the Bruins and Panthers games with their respective start times and lowest prices of 2,500 and 4,000 cents, respectively. Each row contains exactly `title`, `startsAt, and `lowestTierPriceCents`. No GraphQL errors.|
 
+## Authentication and Authorization
+
+### Data Model Updates
+The Auth Service owns user records. `passwordHash` is stored internally and is never returned in API responses.
+
+#### User
+```typescript
+interface User {
+id: string;
+email: string;
+passwordHash: string;
+role: "attendee" | "organizer";
+organizerId: string | null; // organizers only
+}
+```
+#### TokenPair
+```typescript
+interface TokenPair {
+  accessToken: string;
+  refreshToken: string;
+}
+```
+
+### 1. Auth Service Endpoints
+
+| Method | Path | Query params | Request body | Response shape | Success code | Error codes | Notes |
+|--- |--- |--- |--- |--- |--- |--- |---|
+| POST | `/auth/signup` | None | `{ email: string, password: string }` | `TokenPair` | `201 Created` | [`400 INVALID_REQUEST`](#error-codes)<br>[`409 EMAIL_ALREADY_EXISTS`](#error-codes) | **S1:** Creates an attendee account and returns both tokens so the user is signed in immediately upon signup. |
+| POST | `/auth/login` | None | `{ email: string, password: string }` | `TokenPair` | `200 OK` | [`400 INVALID_REQUEST`](#error-codes)<br> [`401 INVALID_CREDENTIALS`](#error-codes) | **S1:** Signs in a returning user with their email and password. |
+| POST | `/auth/refresh` | None | `{ refreshToken: string }` | `TokenPair` | `200 OK` | [`400 INVALID_REQUEST`](#error-codes)<br>[`401 INVALID_REFRESH_TOKEN`](#error-codes) | **S2:** Keeps the user signed in without asking for their password again. **S5:** If a used refresh token shows up again, Auth ends that device’s ability to refresh. |
+| POST | `/auth/logout` | None | `{ refreshToken: string }` | No body | `204 No Content` | [`400 INVALID_REQUEST`](#error-codes)<br>[`401 INVALID_REFRESH_TOKEN`](#error-codes) | **S5:** Ends the session on that device by revoking its refresh tokens. An access token already issued can still work until it expires. |
+
+## 2. Token Design
+
+### Access token
+Auth issues a signed JWT when a user signs up, logs in, or successfully refreshes their session. The access token lasts 15 minutes. The app sends it with protected requests in the `Authorization: Bearer <accessToken>` header.
+
+| Token | Claim | Value | Notes |
+| --- | --- | --- | --- |
+| Auth | `sub` | The signed-in user's `User.id` | sub = who, compares value with `order.buyerUserId` to confirm whether logged in user owns the order. |
+| Auth | `role` | `attendee` or `organizer`, assigned by Auth | Confirms whether account owner is `attendee` or `organizer`, e.g. role based access controls. | 
+| Auth | `organizerId` | The user's organizer ID or `null` for attendees | If role is `organizer`, Catalog compares this value with `event.organizerId` to check who owns the event and can take specific actions. |
+| Auth | `iss` | `ticketing-auth` | iss = who issued it. |
+| Auth | `aud` | `ticketing-api` |aud = who it's for. |
+| Auth | `iat` | When Auth issued the token, in Unix seconds | Timestamp at which the token is issued, countdown to expiry begins. |
+| Auth | `exp` | When the token expires, 15 minutes after `iat` start, in Unix seconds | After expiry, the app will require a new access token. |
+
+### Refresh token
+The refresh token is a randomly generated string. The app sends it to `POST /auth/refresh` to get a new token pair. Auth stores the token's hash and looks up that hash when the app sends it back.
+
+| Token | Field stored by Auth | What it tracks | Notes |
+| --- | --- | --- | --- | 
+| Refresh | `tokenHash` | The hash of the refresh token | Auth hashes the string the app sends and looks up the matching record. |
+| Refresh | `userId` | The user the token belongs to | Auth uses the ID to find the user when it issues a new token pair. |
+| Refresh | `sessionId` | The device session. All refresh tokens issued for that session share this ID. | If an old refresh token is reused, Auth can revoke every refresh token in that session. |
+| Refresh | `expiresAt` | The session deadline, seven days after signup or login | Refreshing tokens keeps the same 7-day deadline. | 
+| Refresh | `usedAt` | When the token was exchanged for a new pair, or `null` if unused | Auth uses this to detect reuse. |
+| Refresh | `revokedAt` | When the token was revoked, or `null` if it hasn't been revoked | A revoked token can no longer be exchanged for a new pair. |
+
+## 3. Permission Matrix
+
+Endpoint | Anonymous | Attendee | Organizer | Notes | 
+| --- | --- | --- | --- | --- |
+| `POST /auth/signup` | Allowed | Allowed | Allowed | **S1:** Creates an attendee account and returns a token pair. Signup assigns the new account's role, e.g. attendee vs. organizer. |
+| `POST /auth/login` | Allowed only with valid credentials | Same | Same | **S1:** Returns a token pair for the account that matches the credentials. |
+| `POST /auth/refresh` | Allowed with a valid refresh token; otherwise `401 INVALID_REFRESH_TOKEN` | Same | Same | **S2/S5:** Issues a new pair and checks for refresh-token reuse. An access token is optional. |
+| `POST /auth/logout` | Allowed with a valid refresh token; otherwise `401 INVALID_REFRESH_TOKEN` | Same | Same | **S5:** Ends the session identified by the refresh token. An access token is optional. |
+| `GET /events` | Allowed | Allowed | Allowed | Public browse list. |
+| `GET /events/{eventId}` | Allowed | Allowed | Allowed | Public event details. |
+| `GET /venues/{venueId}` | Allowed | Allowed | Allowed | Public venue details. |
+| `GET /organizers/{organizerId}` | Allowed | Allowed | Allowed | Public organizer details. |
+| `GET /events/{eventId}/tiers` | Allowed | Allowed | Allowed | Public tiers and live availability. |
+| `GET /tiers` | Allowed | Allowed | Allowed | Public batch tier lookup for browse prices. |
+| `POST /events/{eventId}/holds` | `401 UNAUTHORIZED` | Allowed | `403 FORBIDDEN` | **S3:** Only a signed-in attendee can hold tickets in this updated design. |
+| `PATCH /events/{eventId}` | `401 UNAUTHORIZED` | `403 FORBIDDEN` | Allowed if `event.organizerId == token.organizerId`; otherwise `403 FORBIDDEN` for any attempt to adjust another organizer's event | **S4:** An organizer can update the title and description of an event they own. An unknown event still returns `404 EVENT_NOT_FOUND`. |
+| `GET /v1/orders` | `401 UNAUTHORIZED` | Lists only rows where `order.buyerUserId == token.sub` | Lists only rows where the Catalog event for `order.eventId` has `event.organizerId == token.organizerId` | **S3/S4:** The ownership filter is applied before pagination to return orders specific to that user, e.g efficiency. An optional `eventId` param would help narrow the list. An empty page is successfully returned when no authorized orders match. Organizer results include buyer emails. |
+| `GET /v1/orders/{orderId}` | `401 UNAUTHORIZED` | Allowed if `order.buyerUserId == token.sub`; otherwise `404 ORDER_NOT_FOUND` | `403 FORBIDDEN` | **S3:** An attendee can fetch one order they own - that specific orderId. A missing order and an order belonging to another attendee both return `404 ORDER_NOT_FOUND`. Organizers still use the previously defined list endpoint. |
+
+### GraphQL Auth Changes
+
+Adds `myOrders` to the existing `Query` type and `orders` to the existing `Event` type.
+
+```graphql
+extend type Query {
+  myOrders: [Order!]
+}
+
+extend type Event {
+  orders: [Order!]
+}
+
+type Order {
+  id: ID!
+  eventId: ID!
+  tierId: ID!
+  quantity: Int!
+  totalCents: Int!
+  buyerEmail: String!
+  createdAt: String!
+}
+```
+`myOrders` is for signed-in attendees. `Event.orders` is available only to the organizer who owns that event. A permitted order lookup with zero matches returns 200 with `[]`. The existing `holdTickets` mutation keeps its current schema and now requires a signed-in attendee.
+
+1. What does the gateway do with the token? What does it check, and what does it send to the services?
+
+The gateway reads the bearer token and verifies its signature, issuer, audience and expiration. It checks the required role and forwards that original token to the REST service. Orders and Inventory verify the token and enforce their own rules. Public event fields still continue to work without a token.
+
+2. An attendee queries an event with orders { buyerEmail }. What comes back, field by field?
+
+`myOrders` is scoped to the signed-in attendee’s own orders. `Event.orders` is scoped to all orders for a specific event and is accessible only to the organizer who owns that event.
+
+If a signed-in attendee requests `event(id: "e1") { title orders { buyerEmail } }`, the gateway returns HTTP 200 with the public title and `orders: null`. The errors array contains an entry with `path: ["event", "orders"]` and `extensions.code: "FORBIDDEN"` because an attendee's permission set does not allow them to view an event-wide order or buyer email list.
+
+## Test Cases
+
+Seed volumes: 12 organizer users (1 per organizer) and 50 attendees. Spread the 500 existing orders across the attendees.
+
+| User | Role | Owns |
+| --- | --- | --- |
+| `alice` | Attendee | Order `o1`, for event `e1` |
+| `bob` | Attendee | Order `o2`, for event `e2` |
+| `org1` | Organizer | Event `e1` |
+| `org2` | Organizer | Event `e2` |
+
+Start each test with fresh seed data. Keep state between requests within a test, such as when refreshing a token and then checking whether it can be used again.
+
+| ID | Scenario | As | Request | Expected Status | Expected Response |
+| --- | --- | --- | --- | --- | --- |
+| A01 | Sign up with a new email | Anonymous | `POST /auth/signup` with a new email and password | `201` | Returns an access token and refresh token. The signed access token has `role: "attendee"` and `organizerId: null`. |
+| A02 | Sign up with a taken email | Anonymous | `POST /auth/signup` with Alice's email | `409` | `EMAIL_ALREADY_EXISTS`. |
+| A03 | Try to sign up as an organizer | Anonymous | `POST /auth/signup` with a new email, password, and `role: "organizer"` | `400` | `INVALID_REQUEST`. No account or tokens are created. |
+| A04 | Log in with the right password | Anonymous | `POST /auth/login` with Alice's credentials | `200` | Returns a token pair. The access token's `sub` matches Alice's user ID. |
+| A05 | Log in with a wrong password or unknown email | Anonymous | `POST /auth/login` once with Alice's email and the wrong password, then with an unknown email | `401` for both | Both responses have the same `INVALID_CREDENTIALS` code and message. |
+| A06 | Call a protected route without a valid token | Anonymous, then Alice with an expired token | `GET /v1/orders` first without a token, then with Alice's expired access token | `401` for both | `UNAUTHORIZED`. No orders are returned. |
+| A07 | Refresh once, then reuse the old token | Alice | `POST /auth/refresh` with the original refresh token. Repeat with the original token, then try the replacement token. | `200`, then `401`, then `401` | The first call returns a new pair. Reusing the original returns `INVALID_REFRESH_TOKEN` and revokes the session. The replacement is also rejected. |
+| A08 | Log out | Alice | `POST /auth/logout` with her refresh token. Then try that refresh token and call `GET /v1/orders` with her access token before it expires. | `204`, then `401`, then `200` | Logout has no body. Refresh returns `INVALID_REFRESH_TOKEN`. The unexpired access token still returns only Alice's orders. |
+| A09 | Fetch someone else's order | Alice | `GET /v1/orders/o2` | `404` | `ORDER_NOT_FOUND`. No order details are returned. |
+| A10 | List attendee orders | Alice | GraphQL `query { myOrders { id } }` | `200` | Includes `o1`, excludes `o2`, and contains only orders where `buyerUserId` matches Alice's user ID. No GraphQL errors. |
+| A11 | Edit another organizer's event | Org1 | `PATCH /events/e2` with a new title and description | `403` | `FORBIDDEN`. The title and description stay the same. |
+| A12 | Edit your own event | Org1 | `PATCH /events/e1` with a new title and description | `200` | Returns `e1` with the updated title and description. |
+| A13 | List organizer orders | Org1 | Follow all pages from `GET /v1/orders`, then repeat with `eventId=e2` | `200` | The unfiltered list includes `o1` and its buyer email, excludes `o2`, every returned order has eventId: "e1". Filtering by `e2` returns an empty page. |
+| A14 | Hold tickets with and without login | Anonymous, then Alice | Run `holdTickets` with the same valid event, tier, and quantity, first without a token and then with Alice's token | `200` for both GraphQL responses | The anonymous call returns `holdTickets: null` with `extensions.code: "UNAUTHORIZED"`. Alice's call returns the hold. |
+| G03 | Attendee asks for buyer emails | Alice | `query { event(id: "e1") { title orders { buyerEmail } } }` | `200` | Returns the title and `orders: null`. The error path is `["event", "orders"]` and `extensions.code` is `"FORBIDDEN"`. |
+| G04 | Organizer asks for buyer emails on their event | Org1 | `query { event(id: "e1") { title orders { buyerEmail } } }` | `200` | Returns the title and buyer emails for orders on `e1`, including `o1`. No GraphQL errors. |

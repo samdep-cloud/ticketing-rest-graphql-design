@@ -6,12 +6,18 @@ Run with: uvicorn ticketing.catalog.app:app --port 8001
 from __future__ import annotations
 
 import copy
+import json
 import re
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
+from fastapi import Request
+
 from ticketing.common import ApiError, create_service_app
+from ticketing.security import forbidden, require_claims
 from ticketing.seed import CITY_TIMEZONES, build_world
+
+EDITABLE_EVENT_FIELDS = {"title", "description"}
 
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 WHOLE_NUMBER = re.compile(r"^\d+$")
@@ -108,3 +114,29 @@ def get_organizer(organizerId: str) -> dict:
     if organizer is None:
         raise ApiError(404, "ORGANIZER_NOT_FOUND", "The organizer cannot be found.")
     return organizer
+
+
+@app.patch("/events/{eventId}")
+async def update_event(eventId: str, request: Request) -> dict:
+    # Check order: token (401), role (403), event (404), ownership (403), then body (400).
+    claims = require_claims(request)
+    if claims["role"] != "organizer":
+        raise forbidden()
+    event = store.events.get(eventId)
+    if event is None:
+        raise ApiError(404, "EVENT_NOT_FOUND", "The event cannot be found.")
+    if event["organizerId"] != claims["organizerId"]:
+        raise forbidden()
+
+    invalid = ApiError(400, "INVALID_REQUEST", "The request body is invalid.")
+    try:
+        body = json.loads(await request.body())
+    except (ValueError, UnicodeDecodeError):
+        raise invalid
+    if not isinstance(body, dict) or not body or not set(body) <= EDITABLE_EVENT_FIELDS:
+        raise invalid
+    if not all(isinstance(value, str) and value.strip() for value in body.values()):
+        raise invalid
+
+    event.update(body)
+    return event

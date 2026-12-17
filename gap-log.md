@@ -1,11 +1,15 @@
-I count 58 places where I had to make a choice your design didn't cover. In the **Tested?** column, "No" means a test would still pass if I had chosen differently. Most items fall in that group.
+# REST and GraphQL Design Gaps
+
+> **Note:** This section covers the first build, before auth was added in a separate session. Where the two sections differ, [Auth design gaps](#auth-design-gaps) is current.
+
+These are the places where I had to make a choice your design didn't cover. In the **Tested?** column, "No" means a test would still pass if I had chosen differently. Most items fall in that group.
 
 ## Decisions worth revisiting first
 
-1. **I invented error codes that aren't in your error table.** These are `BAD_REQUEST` (a fallback for malformed requests that shouldn't normally happen), `SERVICE_UNAVAILABLE` and `UPSTREAM_ERROR` (gateway errors when a service is down or sends back something unexpected).
+1. **I invented error codes that aren't in your error table.** These are `BAD_REQUEST` (a fallback for malformed requests that shouldn't normally happen), `SERVICE_UNAVAILABLE` and `UPSTREAM_ERROR` (gateway errors when a service is down or sends back something unexpected). The updated error table now defines `SERVICE_UNAVAILABLE`, but only for Orders when Catalog is unavailable. The gateway's own use of it, and `BAD_REQUEST` and `UPSTREAM_ERROR`, are still my additions.
 2. **The `SERVICE_UNAVAILABLE` message shows the internal service URL to app clients**, for example `http://127.0.0.1:8001 could not be reached.`
 3. **The order cursor can be read and edited.** It's unsigned base64 JSON, so a partner can decode it and forge a starting position.
-4. **I made `lowestPricePerEvent` case-insensitive.** `TRUE` and `True` are accepted, although your message says "true or false."
+4. **`lowestPricePerEvent` was case-insensitive at first.** `TRUE` and `True` were accepted. The updated error table now allows only `true`, `false` or an empty value, and the code follows it, so this is no longer a gap.
 5. **There is no CORS setup on the gateway.** A browser app on another origin would be blocked. Mobile apps aren't affected.
 
 ## Runtime and architecture
@@ -36,7 +40,7 @@ I count 58 places where I had to make a choice your design didn't cover. In the 
 | Values allowed for event `status` | Every event is `on_sale`, and browse doesn't filter on status | R01 checks the value I chose |
 | Event city vs. venue city | Always the same | Yes (seed test) |
 | Generated cities and timezones | 10 US cities, 4 venues each | No |
-| ID formats for generated records | `evt_001`, `venue_01`, `organizer_01`, `tier_evt_001_general`, `order004`–`order500` | No |
+| ID formats for generated records | `evt_001`, `venue_01`, `organizer_01`, `tier_evt_001_general`, `order004`–`order498`. The auth fixtures `e1`, `e2`, `o1` and `o2` replaced two generated events and two generated orders | No |
 | Generated event dates | December 2026 to May 2027, evening start times. Tampa events start February 2027 or later to keep R04 true | R04 only |
 | Generated prices and availability | Base price $20–$90 with ×1.8 and ×3 tiers; about 5% of tiers sold out | No |
 | What the fixture orders contain | `order001` is 2 × `tier_lower`, `order002` is 1 × `tier_club`, `order003` is 2 × `tier_panthers_upper` | No |
@@ -112,3 +116,189 @@ I count 58 places where I had to make a choice your design didn't cover. In the 
 | How to test "10 minutes after it was created" | A fixed clock |
 | Which Python and library versions | Python 3.12, with exact library versions pinned in `requirements.txt` |
 | Whether to test beyond R01–G02 | I added a schema check, seed checks, and design-rule tests |
+
+---
+
+# Auth design gaps
+
+These are the decisions the auth design didn't settle, plus a few choices about how the tests work. In the **Tested?** column, "No" means a test would still pass if I had decided differently.
+
+## Worth revisiting first
+
+1. **The partner sync now needs an organizer login.** The permission matrix returns 401 for anonymous `GET /v1/orders` and has no partner role. The older "Partner nightly sync" section still says `createdAtFrom` is required and doesn't mention auth. I followed the newer rows: `createdAtFrom` is optional, and R08/R11 now run as `org12`.
+2. **Organizer order lists call Catalog once per event.** Catalog has no "events for this organizer" lookup, and I wasn't allowed to add one. Measured live: 184 Catalog requests and about 700 ms for one unfiltered list.
+3. **A missing signing key causes 500 errors instead of stopping startup.** Each process loads its key file on the first request that needs it. If the file is missing, that request returns 500.
+4. **Login has weak protection.** All 62 seeded users share one password, which the README documents. Passwords only need to be non-empty. There's no login rate limit or lockout.
+5. **Some session edge cases end quietly.** Logging out with an already-used refresh token returns 401 but doesn't end the session. Old refresh-token records are never deleted.
+6. **Two meanings of `SERVICE_UNAVAILABLE` reach the app.** Orders' 503 passes through with the design's message. If Orders is unreachable, the gateway sends its own error under the same code, with a message that includes the internal URL.
+
+## Where the design contradicts itself
+
+| The design didn't say | What I decided | Tested? |
+| --- | --- | --- |
+| Which endpoint rows apply | The REST table lists `POST /events/{eventId}/holds` and `GET /v1/orders` twice, once as originally designed and once with auth. I followed the auth rows | Yes |
+| What a cursor is tied to | `INVALID_CURSOR` says a cursor belongs to a "`createdAtFrom` value", but its message says "the same filters". I tied it to both `createdAtFrom` and `eventId` | Partly (code only, not the message) |
+| What the `NUM_TICKETS_UNAVAILABLE` message is | The message cell ends with "Also, returns error.quantityRemaining." I treated that as a note, so the message is still "The selected ticket quantity is not available." | No (R10 checks the code and `quantityRemaining`) |
+| Which REST calls the new GraphQL fields make | The resolver mapping table has no rows for `myOrders` or `Event.orders`. I used `GET /v1/orders` for `myOrders` and `GET /v1/orders?eventId=…` for `Event.orders` | No |
+
+## Runtime, keys and hashing
+
+| The design didn't say | What I decided | Tested? |
+| --- | --- | --- |
+| Auth port | 8004 | No |
+| How apps reach Auth | Directly. The gateway never calls Auth, and GraphQL has no login | No |
+| Where keys live | PEM files in `.keys/`, which can be overridden with `JWT_PRIVATE_KEY_FILE` / `JWT_PUBLIC_KEY_FILE`. RSA 2048, private key file readable only by its owner, created by `generate_keys.py` | No |
+| Missing key file | Fails on first use with a 500, not at startup | No |
+| Key rotation | None, and no `kid` header | No |
+| Argon2 settings | Library defaults, about 270 ms per hash on the development machine | No |
+| Blocking during hashing | Hashing runs in a thread pool, off the event loop | No |
+| Rehashing when settings change | Not done | No |
+| Login rate limiting or lockout | None | No |
+| Simultaneous requests | One lock serializes changes to Auth's users and tokens. Password hashing happens outside it | No |
+| Restarting Auth | Signups and sessions are lost. Issued access tokens keep working until they expire, because the key files persist | No |
+| How Orders reaches Catalog | `CATALOG_URL`, 5-second timeout, at most 20 calls at once, a new client per request, no caching | No |
+| How the gateway finds Orders | `ORDERS_URL`, defaulting to port 8003 | No |
+
+## Seed data
+
+| The design didn't say | What I decided | Tested? |
+| --- | --- | --- |
+| User IDs | `alice`, `bob`, `attendee03`–`attendee50`, `org1`–`org12`. Signups get `user_<random hex>` | Partly (A04 checks `alice`) |
+| Emails | `<user id>@example.com` | Yes |
+| Passwords | One shared demo password, hashed once and reused for all 62 seeded users | Used by tests |
+| Which organizer each org user represents | `org1`–`org11` → `organizer_01`–`organizer_11`, `org12` → `organizer123` | Yes (seed test) |
+| How `e1`/`e2` and `o1`/`o2` fit the totals | They replace generated records, so the totals stay at 200 events and 500 orders | Yes |
+| `e1`/`e2` details | Titles, descriptions, Boston and New York venues, January 2027 dates | G03 checks only the title |
+| `o1`/`o2` details | General Admission tier, quantity 2, created November 10 and 11, before the sync cutoff | Only the cutoff |
+| What `org1` owns | Only `e1`, which A13's "every order is on `e1`" requires | Yes |
+| How orders are spread | Exactly 10 per attendee, shuffled | Yes |
+| `buyerEmail` | The buyer's account email, which changed `order001`–`order003` | Yes |
+| Other generated data | Reshuffled as a side effect of these changes | No |
+| Orders owned by organizer users | None. Only attendees buy | Yes |
+| Order of fields in order JSON | Same as the `Order` interface | No |
+
+## Auth endpoints
+
+| The design didn't say | What I decided | Tested? |
+| --- | --- | --- |
+| Extra body fields | Rejected on all four endpoints, not only signup | Signup only (A03) |
+| Body value types | Every field must be a non-empty string | No |
+| Email format | Checked only at signup: simple `x@y.z` pattern, at most 254 characters | No |
+| Email matching | Trimmed and lowercased at signup and at login | Signup only |
+| Password rules | Non-empty only. No minimum or maximum length, and not trimmed | No |
+| `Content-Type` header | Ignored. The body is always parsed as JSON | No |
+| Order of signup checks | Body → email format → hash password → duplicate check (409) | No |
+| Login timing | An unknown email still checks a password hash, so it takes as long as a wrong password | No |
+| Login with a malformed email | 401 `INVALID_CREDENTIALS`, not 400 | No |
+| Sessions per user | Each signup or login starts a new session, with no limit per user | No |
+| Refresh token format | 32 random bytes, encoded URL-safe (43 characters) | No |
+| How refresh tokens are stored | An unsalted SHA-256 hash, which is enough for random tokens | Partly (raw token not stored) |
+| Reuse vs. expiry | Reuse is checked first, so reusing a used token after the deadline still ends the session | No |
+| Reuse after the session has ended | Plain 401 | Partly (A07) |
+| Session deadline boundary | Expired at exactly 7 days | Yes |
+| Role in a refreshed access token | Read from the user record at refresh time | No |
+| Old refresh-token records | Never deleted | No |
+| Logout with an already-used token | 401, and the session is not ended | No |
+| What logout ends | Every refresh token in that session, including used ones | No (A08 checks only the logged-out token) |
+| Logout with an expired token | 401 | No |
+
+## Access tokens
+
+| The design didn't say | What I decided | Tested? |
+| --- | --- | --- |
+| `iat`/`exp` format | Whole seconds, with `exp` = `iat` + 900 | Yes |
+| JWT header | PyJWT's default (`typ: JWT`), with no `kid` | No |
+| What verification requires | All six standard claims, and `organizerId` present | Partly (wrong key and unsigned tokens) |
+| Claim rules | `role` must be `attendee` or `organizer`. Organizers need a non-empty `organizerId`, and attendees need `null` | No |
+| Clock-skew allowance | None | No |
+| `nbf` | Checked only if present (PyJWT's default) | No |
+| Role or ownership changes | Not seen until the token expires, since services don't ask Auth | No |
+| Parsing the `Authorization` header | `Bearer` matched case-insensitively, token trimmed. Anything else is 401 | Partly |
+| `WWW-Authenticate` header on 401 | Not sent | No |
+
+## Catalog `PATCH /events/{eventId}`
+
+| The design didn't say | What I decided | Tested? |
+| --- | --- | --- |
+| Which problem to report first | Token (401) → role (403) → event exists (404) → ownership (403) → body (400) | Partly |
+| Attendee editing an unknown event | 403, since the role check comes first | No |
+| Body rules | A non-empty object with only `title`/`description`, as non-blank strings | Yes |
+| Stored values | Saved exactly as sent: not trimmed, no length limit | No |
+| Response | The full updated event | Yes |
+
+## Inventory holds
+
+| The design didn't say | What I decided | Tested? |
+| --- | --- | --- |
+| Token vs. body checks | The token and role are checked before the body, so an organizer with a bad body gets 403 | No |
+| Who holds what | Holds don't record the attendee who made them | No |
+
+## Orders
+
+| The design didn't say | What I decided | Tested? |
+| --- | --- | --- |
+| Which problem to report first | Token → `limit` → `createdAtFrom` → `cursor` | No |
+| `createdAtFrom` left out | Returns all permitted orders. This follows the new rows, not the older "Require `createdAtFrom`" text | A13 |
+| Partner access | An organizer token is required. R08/R11 run as `org12` | R08/R11 |
+| `eventId` format | Trimmed. A blank value is ignored | No |
+| `eventId` for an event the organizer doesn't own | Empty page, not 403 | A13 |
+| How ownership is checked | One `GET /events/{id}` per distinct event among the already-filtered orders | Measured live only |
+| Order whose event Catalog doesn't know | Left out | No |
+| Catalog failures | Any failed lookup fails the whole list with 503, including non-404 error responses | Only an unreachable Catalog |
+| What a cursor is tied to | `createdAtFrom` and `eventId`, not the caller | Filters only |
+| What organizers see | Full orders, including `buyerUserId` | No |
+| Organizer requesting a nonexistent order | 403, since the role check comes before the lookup | Existing order only |
+
+## Gateway
+
+| The design didn't say | What I decided | Tested? |
+| --- | --- | --- |
+| Invalid or expired token | Treated as no token: public fields work, protected fields get `UNAUTHORIZED` | Yes |
+| Where roles are checked | At the gateway, before any service call | Yes (`Event.orders`) |
+| Anonymous `holdTickets` on a missing event | `UNAUTHORIZED`, since auth is checked before Catalog | No |
+| Organizer calling `holdTickets` | `FORBIDDEN` from the gateway | No (REST only) |
+| `myOrders` paging | Follows every page at 100 per page, with no page cap | No (Alice has one page) |
+| Organizer calling `myOrders` | `FORBIDDEN` | Yes |
+| `Event.orders` ownership | The gateway checks it, then Orders checks again | Yes |
+| GraphQL error messages | Copied from the REST error table | No |
+| Where the token is forwarded | Only to protected calls, never to public Catalog/Inventory calls | No |
+| Orders unreachable | The gateway's own `SERVICE_UNAVAILABLE`, with the internal URL in the message | No |
+
+## How the tests work
+
+| The design didn't say | What I decided |
+| --- | --- |
+| Keys for tests | A key pair generated once per test run. Most tests create tokens directly to skip Argon2 |
+| How A06 gets an expired token | Auth's clock is set 16 minutes back before Alice logs in |
+| How A13 proves it follows pages | `limit=3` on `e1`'s 5 orders, giving two pages |
+| Existing tests that now need tokens | R07, R10 and R12 run as Alice; R08 and R11 run as `org12` |
+
+---
+
+# Auth security checks
+
+Run on 2026-12-15 against all five services on their real ports. Expected statuses come from the auth design's permission matrix and error table. All 21 requests behaved as expected.
+
+| Check | Request | Expected | Actual |
+| --- | --- | --- | --- |
+| 1 Gateway bypass | `PATCH` Catalog `/events/e1`, no token | 401 | **401** `UNAUTHORIZED` |
+| 1 Gateway bypass | `PATCH` Catalog `/events/e1`, Alice | 403 | **403** `FORBIDDEN` |
+| 1 Gateway bypass | `GET` Orders `/v1/orders`, no token | 401 | **401** `UNAUTHORIZED` |
+| 1 Gateway bypass | `GET` Orders `/v1/orders`, Alice | 200, only Alice's | **200**, 10 orders, all Alice's |
+| 2 Other people's data | Orders `GET /v1/orders/o2` (Bob's), Alice | 404 | **404** `ORDER_NOT_FOUND` |
+| 2 Other people's data | Gateway `order(id: "o2")`, Alice | Rejected | **200** with error "Cannot query field 'order'" |
+| 2 Other people's data | Gateway `myOrders`, Alice | 200, no `o2` | **200**, 10 orders, no `o2` |
+| 2 Other people's data | Gateway `event(id: "e2") { orders }`, Alice | 200, `FORBIDDEN` | **200**, `orders: null`, `FORBIDDEN` |
+| 2 Other people's data | `PATCH` Catalog `/events/e2`, org1 | 403 | **403** `FORBIDDEN` |
+| 2 Other people's data | Orders `GET /v1/orders?eventId=e2`, org1 | 200, empty page | **200**, 0 orders, `nextCursor: null` |
+| 2 Other people's data | Gateway `event(id: "e2") { orders }`, org1 | 200, `FORBIDDEN` | **200**, `orders: null`, `FORBIDDEN` |
+| 3 Token tampering | Orders `GET /v1/orders`, Alice's token with `sub` changed to `bob` | 401 | **401** `UNAUTHORIZED` |
+| 3 Token tampering | Same tampered token, gateway `myOrders` | 200, `UNAUTHORIZED` | **200**, `myOrders: null`, `UNAUTHORIZED` |
+| 3 Token tampering | Orders `GET /v1/orders`, Alice's expired token | 401 | **401** `UNAUTHORIZED` |
+| 3 Token tampering | Expired token with `exp` moved forward | 401 | **401** `UNAUTHORIZED` |
+| 4 Logout and refresh reuse | Log in, refresh with token #1 | 200 | **200**, new pair |
+| 4 Logout and refresh reuse | Refresh again with old token #1 | 401 | **401** `INVALID_REFRESH_TOKEN` |
+| 4 Logout and refresh reuse | Refresh with new token #2 | 401 | **401** `INVALID_REFRESH_TOKEN` |
+| 4 Logout and refresh reuse | Log in again, log out | 204 | **204**, empty body |
+| 4 Logout and refresh reuse | Refresh with the logged-out token | 401 | **401** `INVALID_REFRESH_TOKEN` |
+| 4 Logout and refresh reuse | Orders `GET /v1/orders` with the access token from before logout | 200 | **200**, Alice's 10 orders |

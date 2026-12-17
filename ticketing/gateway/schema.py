@@ -10,6 +10,13 @@ when the client asks for that field:
 - Query.browseEvents                               -> Catalog  GET /events
 - BrowseEvent.lowestTierPriceCents                 -> Inventory GET /tiers?eventIds=...&lowestPricePerEvent=true
 - Mutation.holdTickets                             -> Inventory POST /events/{eventId}/holds
+- Query.myOrders                                   -> Orders   GET /v1/orders (every page)
+- Event.orders                                     -> Orders   GET /v1/orders?eventId=... (every page)
+
+Protected fields (holdTickets, myOrders, Event.orders) need a verified access
+token with the right role; the gateway forwards that original token to the
+service, which verifies it again and applies its own rules. Public fields work
+without a token.
 
 For lowestTierPriceCents, every row in one browse result goes through the same
 per-request DataLoader, so the rows share a single batched Inventory call.
@@ -27,16 +34,29 @@ from strawberry.dataloader import DataLoader
 from strawberry.fastapi import BaseContext
 from strawberry.types import Info
 
-from ticketing.gateway.upstream import call
+from ticketing.gateway.upstream import UpstreamError, call
 
 BROWSE_LIMIT = 20
+ORDERS_PAGE_LIMIT = 100
 
 
 class GatewayContext(BaseContext):
-    def __init__(self, catalog: httpx.AsyncClient, inventory: httpx.AsyncClient) -> None:
+    def __init__(
+        self,
+        catalog: httpx.AsyncClient,
+        inventory: httpx.AsyncClient,
+        orders: httpx.AsyncClient,
+        access_token: Optional[str] = None,
+        claims: Optional[dict] = None,
+    ) -> None:
         super().__init__()
         self.catalog = catalog
         self.inventory = inventory
+        self.orders = orders
+        # The original bearer token and its verified claims, or None if the
+        # request had no token or the token failed verification.
+        self.access_token = access_token
+        self.claims = claims
         # A new loader per request, so prices are never reused across requests.
         self.lowest_tier_loader: DataLoader[str, Optional[dict]] = DataLoader(
             load_fn=self._load_lowest_tiers, max_batch_size=BROWSE_LIMIT
@@ -52,6 +72,50 @@ class GatewayContext(BaseContext):
 
 
 GatewayInfo = Info[GatewayContext, None]
+
+
+def require_role(info: GatewayInfo, role: str) -> dict:
+    """The caller's claims if they hold `role`. No valid token is UNAUTHORIZED; another role is FORBIDDEN."""
+    claims = info.context.claims
+    if claims is None:
+        raise UpstreamError("UNAUTHORIZED", "A valid access token is required.")
+    if claims["role"] != role:
+        raise UpstreamError("FORBIDDEN", "You do not have permission to perform this action.")
+    return claims
+
+
+def _auth_header(info: GatewayInfo) -> dict[str, str]:
+    return {"Authorization": f"Bearer {info.context.access_token}"}
+
+
+async def _all_orders(info: GatewayInfo, **filters: str) -> list["Order"]:
+    """Follow nextCursor until the Orders Service has returned every permitted order."""
+    params: dict[str, object] = {"limit": ORDERS_PAGE_LIMIT, **filters}
+    orders: list[Order] = []
+    while True:
+        page = await call(info.context.orders, "GET", "/v1/orders", params=params, headers=_auth_header(info))
+        orders += [Order.from_rest(order) for order in page["orders"]]
+        if page["nextCursor"] is None:
+            return orders
+        params["cursor"] = page["nextCursor"]
+
+
+@strawberry.type
+class Order:
+    id: strawberry.ID
+    event_id: strawberry.ID
+    tier_id: strawberry.ID
+    quantity: int
+    total_cents: int
+    buyer_email: str
+    created_at: str
+
+    @classmethod
+    def from_rest(cls, order: dict) -> "Order":
+        return cls(id=strawberry.ID(order["id"]), event_id=strawberry.ID(order["eventId"]),
+                   tier_id=strawberry.ID(order["tierId"]), quantity=order["quantity"],
+                   total_cents=order["totalCents"], buyer_email=order["buyerEmail"],
+                   created_at=order["createdAt"])
 
 
 @strawberry.type
@@ -103,6 +167,14 @@ class Event:
             for t in tiers
         ]
 
+    @strawberry.field
+    async def orders(self, info: GatewayInfo) -> Optional[list[Order]]:
+        # Only the organizer who owns this event. Orders checks ownership again.
+        claims = require_role(info, "organizer")
+        if claims["organizerId"] != self.organizer_id:
+            raise UpstreamError("FORBIDDEN", "You do not have permission to perform this action.")
+        return await _all_orders(info, eventId=self.event_id)
+
 
 @strawberry.type
 class BrowseEvent:
@@ -152,6 +224,11 @@ class Query:
         )
         return [BrowseEvent(title=e["title"], starts_at=e["startsAt"], event_id=e["id"]) for e in events]
 
+    @strawberry.field
+    async def my_orders(self, info: GatewayInfo) -> Optional[list[Order]]:
+        require_role(info, "attendee")
+        return await _all_orders(info)
+
 
 @strawberry.type
 class Mutation:
@@ -159,11 +236,12 @@ class Mutation:
     async def hold_tickets(
         self, info: GatewayInfo, event_id: strawberry.ID, tier_id: strawberry.ID, quantity: int
     ) -> Optional[TicketHold]:
-        # Catalog first: a missing event stops here with EVENT_NOT_FOUND.
+        # A signed-in attendee only. Then Catalog: a missing event stops with EVENT_NOT_FOUND.
+        require_role(info, "attendee")
         await _fetch_event(info, event_id)
         hold = await call(
             info.context.inventory, "POST", f"/events/{quote(event_id, safe='')}/holds",
-            json={"tierId": tier_id, "quantity": quantity},
+            json={"tierId": tier_id, "quantity": quantity}, headers=_auth_header(info),
         )
         return TicketHold(id=strawberry.ID(hold["id"]), tier_id=strawberry.ID(hold["tierId"]),
                           quantity=hold["quantity"], expires_at=hold["expiresAt"])

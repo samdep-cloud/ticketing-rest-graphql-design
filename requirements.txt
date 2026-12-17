@@ -3,4 +3,7 @@ uvicorn==0.54.0
 strawberry-graphql==0.341.3
 httpx==0.28.1
 tzdata==2026.6
+PyJWT[crypto]==2.15.1
+cryptography==51.0.1
+argon2-cffi==25.1.0
 pytest==9.2.0

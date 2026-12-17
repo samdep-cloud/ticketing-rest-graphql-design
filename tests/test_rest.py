@@ -5,9 +5,13 @@ from __future__ import annotations
 from datetime import timedelta
 
 from ticketing.common import to_iso
-from tests.conftest import FIXED_NOW
+from tests.conftest import FIXED_NOW, bearer
 
 SYNC_CUTOFF = "2026-11-20T08:00:00Z"
+
+# Holds now need a signed-in attendee, and /v1/orders needs a token. The sync
+# cases run as org12, the Tampa Bay Lightning organizer that owns event123 and event456.
+SYNC_ORGANIZER = "org12"
 
 
 def upper_level_remaining(inventory) -> int:
@@ -88,7 +92,7 @@ def test_r06_get_the_cheapest_tier_for_each_game_in_one_call(inventory):
 
 
 def test_r07_hold_one_upper_level_ticket_and_verify_availability(inventory):
-    hold_response = inventory.post("/events/event123/holds", json={"tierId": "tier_upper", "quantity": 1})
+    hold_response = inventory.post("/events/event123/holds", json={"tierId": "tier_upper", "quantity": 1}, headers=bearer("alice"))
 
     assert hold_response.status_code == 201
     hold = hold_response.json()
@@ -102,7 +106,7 @@ def test_r07_hold_one_upper_level_ticket_and_verify_availability(inventory):
 
 
 def test_r08_pull_orders_across_two_pages(orders):
-    first = orders.get("/v1/orders", params={"createdAtFrom": SYNC_CUTOFF, "limit": 2})
+    first = orders.get("/v1/orders", params={"createdAtFrom": SYNC_CUTOFF, "limit": 2}, headers=bearer(SYNC_ORGANIZER))
 
     assert first.status_code == 200
     first_page = first.json()
@@ -110,7 +114,8 @@ def test_r08_pull_orders_across_two_pages(orders):
     assert first_page["nextCursor"]
 
     second = orders.get(
-        "/v1/orders", params={"createdAtFrom": SYNC_CUTOFF, "limit": 2, "cursor": first_page["nextCursor"]}
+        "/v1/orders", params={"createdAtFrom": SYNC_CUTOFF, "limit": 2, "cursor": first_page["nextCursor"]},
+        headers=bearer(SYNC_ORGANIZER),
     )
 
     assert second.status_code == 200
@@ -126,7 +131,7 @@ def test_r09_look_up_an_event_that_does_not_exist(catalog):
 
 
 def test_r10_try_to_hold_5_tickets_with_only_2_available(inventory):
-    response = inventory.post("/events/event123/holds", json={"tierId": "tier_upper", "quantity": 5})
+    response = inventory.post("/events/event123/holds", json={"tierId": "tier_upper", "quantity": 5}, headers=bearer("alice"))
 
     assert response.status_code == 409
     error = response.json()["error"]
@@ -136,13 +141,15 @@ def test_r10_try_to_hold_5_tickets_with_only_2_available(inventory):
 
 
 def test_r11_try_to_continue_after_the_last_page(orders):
-    first = orders.get("/v1/orders", params={"createdAtFrom": SYNC_CUTOFF, "limit": 2}).json()
+    first = orders.get("/v1/orders", params={"createdAtFrom": SYNC_CUTOFF, "limit": 2}, headers=bearer(SYNC_ORGANIZER)).json()
     last = orders.get(
-        "/v1/orders", params={"createdAtFrom": SYNC_CUTOFF, "limit": 2, "cursor": first["nextCursor"]}
+        "/v1/orders", params={"createdAtFrom": SYNC_CUTOFF, "limit": 2, "cursor": first["nextCursor"]},
+        headers=bearer(SYNC_ORGANIZER),
     ).json()
     assert last["nextCursor"] is None
 
-    response = orders.get("/v1/orders", params={"createdAtFrom": SYNC_CUTOFF, "limit": 2, "cursor": "null"})
+    response = orders.get("/v1/orders", params={"createdAtFrom": SYNC_CUTOFF, "limit": 2, "cursor": "null"},
+                          headers=bearer(SYNC_ORGANIZER))
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "INVALID_CURSOR"
@@ -152,7 +159,7 @@ def test_r12_send_an_incomplete_json_body_for_a_hold(inventory):
     response = inventory.post(
         "/events/event123/holds",
         content='{"tierId":"tier_upper","quantity":',
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **bearer("alice")},
     )
 
     assert response.status_code == 400

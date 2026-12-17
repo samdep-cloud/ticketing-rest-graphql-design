@@ -1,12 +1,14 @@
-"""Deterministic seed data for all three services.
+"""Deterministic seed data for all four services.
 
 `build_world()` produces the same records on every call: the named fixtures from
 api-design.md plus generated records that bring the totals to 200 events,
-40 venues, 12 organizers, 600 tiers (3 per event), and 500 orders.
+40 venues, 12 organizers, 600 tiers (3 per event), 500 orders, and 62 users
+(12 organizer users, one per organizer, and 50 attendees with 10 orders each).
 
 Each service process calls the builder for its own slice and keeps only that
 slice in memory, so Catalog never holds tiers, Inventory never holds events,
-and so on. The services share this code, not their data.
+Auth is the only service with users, and so on. The services share this code,
+not their data.
 """
 
 from __future__ import annotations
@@ -22,6 +24,17 @@ VENUE_COUNT = 40
 ORGANIZER_COUNT = 12
 TIERS_PER_EVENT = 3
 ORDER_COUNT = 500
+ATTENDEE_COUNT = 50
+
+# Every seeded user signs in with this password. Seed data is for local
+# development and tests only; Auth stores only an Argon2 hash of it.
+SEED_PASSWORD = "ticketing-demo-password"
+
+# The organizer each organizer user represents. org1 owns only e1 and org2 owns
+# e2, as the auth test cases require. org12 represents the Tampa Bay Lightning
+# (organizer123), which owns event123 and event456.
+ORGANIZER_USER_IDS = {f"org{i}": f"organizer_{i:02d}" for i in range(1, ORGANIZER_COUNT)}
+ORGANIZER_USER_IDS[f"org{ORGANIZER_COUNT}"] = "organizer123"
 
 # The sync cutoff in the R08 fixture. Only the three named orders are created at
 # or after it.
@@ -73,6 +86,16 @@ class World:
     events: list[dict]
     tiers: list[dict]
     orders: list[dict]
+    users: list[dict]  # Without passwordHash: the Auth Service hashes SEED_PASSWORD itself.
+
+
+def _users() -> list[dict]:
+    attendee_ids = ["alice", "bob"] + [f"attendee{i:02d}" for i in range(3, ATTENDEE_COUNT + 1)]
+    users = [{"id": user_id, "email": f"{user_id}@example.com", "role": "attendee", "organizerId": None}
+             for user_id in attendee_ids]
+    users += [{"id": user_id, "email": f"{user_id}@example.com", "role": "organizer", "organizerId": organizer_id}
+              for user_id, organizer_id in ORGANIZER_USER_IDS.items()]
+    return users
 
 
 def _fixture_venue() -> dict:
@@ -129,14 +152,41 @@ def _fixture_tiers() -> list[dict]:
     ]
 
 
+def _auth_fixture_events() -> list[dict]:
+    """e1 and e2 from the auth test cases, owned by org1's and org2's organizers."""
+    return [
+        {
+            "id": "e1",
+            "title": "Juniper Lane Live",
+            "description": "Juniper Lane plays an evening set.",
+            "startsAt": "2027-01-16T01:00:00Z",
+            "city": "Boston",
+            "venueId": "venue_01",
+            "organizerId": ORGANIZER_USER_IDS["org1"],
+            "status": "on_sale",
+        },
+        {
+            "id": "e2",
+            "title": "Static Bloom in Concert",
+            "description": "Static Bloom returns for one night only.",
+            "startsAt": "2027-01-23T01:00:00Z",
+            "city": "New York",
+            "venueId": "venue_02",
+            "organizerId": ORGANIZER_USER_IDS["org2"],
+            "status": "on_sale",
+        },
+    ]
+
+
+# Named orders. buyerUserId and buyerEmail are filled in when orders are assigned to attendees.
 def _fixture_orders() -> list[dict]:
     return [
         {"id": "order001", "eventId": "event123", "tierId": "tier_lower", "quantity": 2,
-         "totalCents": 7000, "buyerEmail": "buyer001@example.com", "createdAt": "2026-11-20T08:00:00Z"},
+         "totalCents": 7000, "createdAt": "2026-11-20T08:00:00Z"},
         {"id": "order002", "eventId": "event123", "tierId": "tier_club", "quantity": 1,
-         "totalCents": 5000, "buyerEmail": "buyer002@example.com", "createdAt": "2026-11-20T08:00:00Z"},
+         "totalCents": 5000, "createdAt": "2026-11-20T08:00:00Z"},
         {"id": "order003", "eventId": "event456", "tierId": "tier_panthers_upper", "quantity": 2,
-         "totalCents": 8000, "buyerEmail": "buyer003@example.com", "createdAt": "2026-11-20T08:01:00Z"},
+         "totalCents": 8000, "createdAt": "2026-11-20T08:01:00Z"},
     ]
 
 
@@ -173,6 +223,18 @@ def build_world() -> World:
 
     events = _fixture_events()
     tiers = _fixture_tiers()
+
+    # e1 and e2 replace two generated events, so the total stays at 200.
+    for fixture in _auth_fixture_events():
+        venue = next(v for v in venues if v["id"] == fixture["venueId"])
+        events.append(fixture)
+        _append_tiers(rng, tiers, fixture["id"], venue)
+
+    # organizer123 owns only the two Tampa fixtures, and org1's organizer owns only e1
+    # (A13 expects every order org1 can see to be on e1). Generated events go to the
+    # other ten organizers.
+    reserved = {"organizer123", ORGANIZER_USER_IDS["org1"]}
+    generated_organizers = [o for o in organizers if o["id"] not in reserved]
     generated_venues = venues[1:]
     for i in range(1, EVENT_COUNT - len(events) + 1):
         venue = rng.choice(generated_venues)
@@ -191,28 +253,28 @@ def build_world() -> World:
             "startsAt": to_iso(start),
             "city": venue["city"],
             "venueId": venue["id"],
-            "organizerId": rng.choice(organizers[1:])["id"],
+            "organizerId": rng.choice(generated_organizers)["id"],
             "status": "on_sale",
         })
+        _append_tiers(rng, tiers, event_id, venue)
 
-        base = rng.randrange(2000, 9001, 500)
-        for name, multiplier, share in zip(_TIER_NAMES, (1.0, 1.8, 3.0), (0.6, 0.3, 0.1)):
-            total = max(20, int(venue["capacity"] * share))
-            remaining = 0 if rng.random() < 0.05 else rng.randint(0, total)
-            tiers.append({
-                "id": f"tier_{event_id}_{name.split()[0].lower()}",
-                "eventId": event_id,
-                "name": name,
-                "priceCents": int(base * multiplier) // 100 * 100,
-                "quantityTotal": total,
-                "quantityRemaining": remaining,
-            })
+    users = _users()
+    attendees = {u["id"]: u for u in users if u["role"] == "attendee"}
 
-    # Orders: the three fixtures plus generated history before the sync cutoff.
+    # Orders: the three sync fixtures, o1 and o2, and generated history before the sync cutoff.
+    tiers_by_id = {t["id"]: t for t in tiers}
     orders = _fixture_orders()
+    for order_id, buyer, tier_id, created_at in (
+        ("o1", "alice", "tier_e1_general", "2026-11-10T15:00:00Z"),
+        ("o2", "bob", "tier_e2_general", "2026-11-11T15:00:00Z"),
+    ):
+        tier = tiers_by_id[tier_id]
+        orders.append({"id": order_id, "eventId": tier["eventId"], "tierId": tier_id, "quantity": 2,
+                       "totalCents": tier["priceCents"] * 2, "buyerUserId": buyer, "createdAt": created_at})
+
     window_start = utc(2026, 10, 1)
     window_seconds = int((SYNC_CUTOFF - window_start).total_seconds())
-    for i in range(len(orders) + 1, ORDER_COUNT + 1):
+    for i in range(len(_fixture_orders()) + 1, ORDER_COUNT - 2 + 1):
         tier = rng.choice(tiers)
         quantity = rng.randint(1, 6)
         created = window_start + timedelta(seconds=rng.randrange(window_seconds))
@@ -222,8 +284,40 @@ def build_world() -> World:
             "tierId": tier["id"],
             "quantity": quantity,
             "totalCents": tier["priceCents"] * quantity,
-            "buyerEmail": f"buyer{i:03d}@example.com",
             "createdAt": to_iso(created),
         })
 
-    return World(venues=venues, organizers=organizers, events=events, tiers=tiers, orders=orders)
+    # Spread the 500 orders evenly across the 50 attendees (10 each). o1 and o2
+    # already count toward alice's and bob's ten.
+    per_attendee = ORDER_COUNT // len(attendees)
+    slots = [user_id for user_id in attendees for _ in range(per_attendee)]
+    slots.remove("alice")
+    slots.remove("bob")
+    rng.shuffle(slots)
+    unassigned = iter(slots)
+    for index, order in enumerate(orders):
+        buyer = attendees[order.get("buyerUserId") or next(unassigned)]
+        # Same field order as the Order interface in the design.
+        orders[index] = {
+            "id": order["id"], "eventId": order["eventId"], "tierId": order["tierId"],
+            "buyerUserId": buyer["id"], "quantity": order["quantity"], "totalCents": order["totalCents"],
+            "buyerEmail": buyer["email"], "createdAt": order["createdAt"],
+        }
+
+    return World(venues=venues, organizers=organizers, events=events, tiers=tiers, orders=orders, users=users)
+
+
+def _append_tiers(rng: random.Random, tiers: list[dict], event_id: str, venue: dict) -> None:
+    """Three tiers per event: General Admission, Reserved, and VIP."""
+    base = rng.randrange(2000, 9001, 500)
+    for name, multiplier, share in zip(_TIER_NAMES, (1.0, 1.8, 3.0), (0.6, 0.3, 0.1)):
+        total = max(20, int(venue["capacity"] * share))
+        remaining = 0 if rng.random() < 0.05 else rng.randint(0, total)
+        tiers.append({
+            "id": f"tier_{event_id}_{name.split()[0].lower()}",
+            "eventId": event_id,
+            "name": name,
+            "priceCents": int(base * multiplier) // 100 * 100,
+            "quantityTotal": total,
+            "quantityRemaining": remaining,
+        })

@@ -24,7 +24,8 @@ query { browseEvents(city: "Tampa", start_date: "2026-12-01", end_date: "2026-12
 
 
 def test_gateway_schema_matches_the_design():
-    design_sdl = re.search(r"```graphql\n(.*?)```", DESIGN_DOC.read_text(), re.S).group(1)
+    # The base schema plus the auth additions (extend type Query / Event, type Order).
+    design_sdl = "\n".join(re.findall(r"```graphql\n(.*?)```", DESIGN_DOC.read_text(), re.S))
 
     expected = print_schema(lexicographic_sort_schema(build_schema(design_sdl)))
     actual = print_schema(lexicographic_sort_schema(schema._schema))

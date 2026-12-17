@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from tests.conftest import FIXED_NOW
+from tests.conftest import FIXED_NOW, bearer
 from tests.test_rest import upper_level_remaining
 
 HOLD_MUTATION = """
@@ -15,7 +15,8 @@ mutation($eventId: ID!, $tierId: ID!, $quantity: Int!) {
 
 
 def test_expired_hold_returns_its_seats(inventory, clock):
-    assert inventory.post("/events/event123/holds", json={"tierId": "tier_upper", "quantity": 2}).status_code == 201
+    assert inventory.post("/events/event123/holds", json={"tierId": "tier_upper", "quantity": 2},
+                          headers=bearer("alice")).status_code == 201
     assert upper_level_remaining(inventory) == 0
 
     clock.now = FIXED_NOW + timedelta(minutes=9, seconds=59)
@@ -51,7 +52,7 @@ def test_browse_trims_city_ignores_case_and_returns_empty_for_typos(catalog):
 
 
 def test_hold_tickets_returns_null_with_quantity_remaining_on_409(gateway):
-    response = gateway.post("/graphql", json={
+    response = gateway.post("/graphql", headers=bearer("alice"), json={
         "query": HOLD_MUTATION, "variables": {"eventId": "event123", "tierId": "tier_upper", "quantity": 5},
     })
 
@@ -61,7 +62,7 @@ def test_hold_tickets_returns_null_with_quantity_remaining_on_409(gateway):
 
 
 def test_hold_tickets_stops_at_catalog_when_the_event_is_missing(gateway, upstream_calls):
-    response = gateway.post("/graphql", json={
+    response = gateway.post("/graphql", headers=bearer("alice"), json={
         "query": HOLD_MUTATION, "variables": {"eventId": "event_missing", "tierId": "tier_upper", "quantity": 1},
     })
 
@@ -72,7 +73,7 @@ def test_hold_tickets_stops_at_catalog_when_the_event_is_missing(gateway, upstre
 
 
 def test_hold_tickets_creates_a_hold(gateway, inventory):
-    response = gateway.post("/graphql", json={
+    response = gateway.post("/graphql", headers=bearer("alice"), json={
         "query": HOLD_MUTATION, "variables": {"eventId": "event123", "tierId": "tier_upper", "quantity": 1},
     })
 

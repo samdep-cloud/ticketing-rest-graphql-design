@@ -16,6 +16,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from ticketing.common import ApiError, create_service_app, now_utc, to_iso
+from ticketing.security import forbidden, require_claims
 from ticketing.seed import build_world
 
 HOLD_DURATION = timedelta(minutes=10)
@@ -95,7 +96,7 @@ def get_tiers(eventIds: str | None = None, lowestPricePerEvent: str | None = Non
     if not event_ids or any(not part for part in event_ids):
         raise _invalid_query("Provide event IDs as a comma-separated list of non-empty event IDs.")
 
-    flag = (lowestPricePerEvent or "").strip().lower()
+    flag = lowestPricePerEvent or ""
     if flag not in ("", "true", "false"):
         raise _invalid_query("Provide lowestPricePerEvent as true or false.")
 
@@ -113,6 +114,10 @@ def get_tiers(eventIds: str | None = None, lowestPricePerEvent: str | None = Non
 
 @app.post("/events/{eventId}/holds", status_code=201)
 async def create_hold(eventId: str, request: Request) -> JSONResponse:
+    # Only a signed-in attendee can hold tickets: no token is 401, an organizer is 403.
+    if require_claims(request)["role"] != "attendee":
+        raise forbidden()
+
     try:
         body = json.loads(await request.body())
     except (ValueError, UnicodeDecodeError):
